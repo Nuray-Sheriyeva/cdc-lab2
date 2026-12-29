@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 CLOCK = 0
+VC = {} # node name: number
 LOG = []
 LOCK = threading.Lock()
 OUTBOX = {peer: [] for peer in PEERS}
@@ -50,7 +51,8 @@ class Handler(BaseHTTPRequestHandler):
             text = self.body()["text"]
             with LOCK:
                 CLOCK += 1
-                message = {"text": text, "from": NODE_ID, "lamport": CLOCK}
+                VC[NODE_ID] = VC.get(NODE_ID, 0) + 1
+                message = {"text": text, "from": NODE_ID, "lamport": CLOCK, "vc": dict(VC)}
                 LOG.append(message)
                 for peer in PEERS:
                     OUTBOX[peer].append(message)
@@ -62,6 +64,9 @@ class Handler(BaseHTTPRequestHandler):
                 for old in LOG:
                     if old["from"] == message["from"] and old["lamport"] == message["lamport"]:
                         return self.reply(200, {"ok":"True"}) # already have it, stop trying
+                for node, count in message["vc"].items():
+                    VC[node] = max(VC.get(node, 0), count)
+                VC[NODE_ID] = VC.get(NODE_ID, 0) + 1
                 CLOCK = max(CLOCK, message["lamport"]) + 1
                 LOG.append(message)
             return self.reply(200, {"ok": True})
