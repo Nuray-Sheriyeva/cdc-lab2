@@ -1,6 +1,6 @@
 # Notes
 
-Team: Your Name, Partner Name
+Team: Sheriyeva Nuray
 
 **How to run my image:**
 

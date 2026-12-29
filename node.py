@@ -1,11 +1,29 @@
 """One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
 import json
 import os
+import threading
+import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+CLOCK = 0
+LOG = []
+LOCK = threading.Lock()
+OUTBOX = {peer: [] for peer in PEERS}
 
+def sender(peer):
+    while True:
+        if OUTBOX[peer]:
+            message = OUTBOX[peer][0] #the oldest
+            try:
+                url = f"http://{peer}/receive"
+                urllib.request.urlopen(url, data=json.dumps(message).encode(), timeout=1)
+                OUTBOX[peer].pop(0)
+            except OSError:
+                pass
+        time.sleep(0.05)
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
@@ -22,10 +40,32 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        elif self.path == "/log":       # TODO: /log (Part 1), /kv/<key> (Part 4)
+            return self.reply(200, {"messages":LOG})
+        self.reply(404, {"error":"not implemented"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        global CLOCK # to change outer CLOCK
+        if self.path == "/say":       # TODO: /say (Part 1)
+            text = self.body()["text"]
+            with LOCK:
+                CLOCK += 1
+                message = {"text": text, "from": NODE_ID, "lamport": CLOCK}
+                LOG.append(message)
+                for peer in PEERS:
+                    OUTBOX[peer].append(message)
+            return self.reply(200, {"ok": True})
+        
+        elif self.path == "/receive":
+            message = self.body()
+            with LOCK:
+                for old in LOG:
+                    if old["from"] == message["from"] and old["lamport"] == message["lamport"]:
+                        return self.reply(200, {"ok":"True"}) # already have it, stop trying
+                CLOCK = max(CLOCK, message["lamport"]) + 1
+                LOG.append(message)
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
@@ -33,5 +73,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+for peer in PEERS:
+    threading.Thread(target=sender, args=(peer,), daemon=True).start()
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
