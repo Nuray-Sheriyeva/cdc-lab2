@@ -12,15 +12,16 @@ CLOCK = 0                                       # Lamport clock
 VC = {}                                         # vector clock: node name -> counter
 LOG = []                                        # messages that are shown
 WAITING = []                                    # arrived, but not shown yet
+STORE = {}                                      # key -> list of {"value", "vc"}
 LOCK = threading.Lock()
 OUTBOX = {peer: [] for peer in PEERS}           # messages still to be sent
 
 def sender(peer):
     while True:
         if OUTBOX[peer]:
-            message = OUTBOX[peer][0]           # the oldest
+            path, message = OUTBOX[peer][0]     # the oldest
             try:
-                url = f"http://{peer}/receive"
+                url = f"http://{peer}{path}"
                 urllib.request.urlopen(url, data=json.dumps(message).encode(), timeout=1)
                 OUTBOX[peer].pop(0)             # remove only after it succeeded
             except OSError:
@@ -48,6 +49,17 @@ def show(message):                              # this is the moment it counts a
     CLOCK = max(CLOCK, message["lamport"]) + 1
     LOG.append(message)
 
+def before(x, y):                               # is clock x before clock y?
+    return x != y and all(count <= y.get(node, 0) for node, count in x.items())
+
+def add_version(key, new):
+    versions = STORE.get(key, [])
+    for old in versions:
+        if old["vc"] == new["vc"] or before(new["vc"], old["vc"]):
+            return                              # we already have this or a newer one
+    # drop versions that the new one replaces, keep concurrent ones (conflict)
+    STORE[key] = [v for v in versions if not before(v["vc"], new["vc"])] + [new]
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -63,8 +75,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        elif self.path == "/log":       # TODO: /kv/<key> (Part 4)
+        elif self.path == "/log":
             return self.reply(200, {"messages": LOG})
+        elif self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+            with LOCK:
+                return self.reply(200, {"versions": STORE.get(key, [])})
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -78,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
                            "vc": dict(VC), "seen": count_seen()}
                 LOG.append(message)
                 for peer in PEERS:
-                    OUTBOX[peer].append(message)
+                    OUTBOX[peer].append(("/receive", message))
             return self.reply(200, {"ok": True})
 
         elif self.path == "/receive":
@@ -98,10 +114,29 @@ class Handler(BaseHTTPRequestHandler):
                             progress = True
                             break               # start over, the list changed
             return self.reply(200, {"ok": True})
+
+        elif self.path == "/replicate":         # a version written on another node
+            data = self.body()
+            with LOCK:
+                add_version(data["key"], data["version"])
+            return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if not self.path.startswith("/kv/"):
+            return self.reply(404, {"error": "not found"})
+        key = self.path[len("/kv/"):]
+        data = self.body()
+        with LOCK:
+            vc = dict(data["context"])
+            # highest counter this node has already used for this key
+            used = max([v["vc"].get(NODE_ID, 0) for v in STORE.get(key, [])], default=0)
+            vc[NODE_ID] = max(used, vc.get(NODE_ID, 0)) + 1
+            version = {"value": data["value"], "vc": vc}
+            add_version(key, version)
+            for peer in PEERS:
+                OUTBOX[peer].append(("/replicate", {"key": key, "version": version}))
+        self.reply(200, {"ok": True})
 
     def log_message(self, *args):
         pass
